@@ -1,25 +1,11 @@
-// 3E Metronome
-//
-// A metronome designed for instrumental practice. 
-// Sends MIDI notes and requires an external sound source.
-//
-// Features:
-//
-// - Timer: can stop the metronome after a defined interval
-// - Sprint: can increase the tempo automatically over time
-// - Tempo steps: tempo changes follow the stepped scaling of traditional mechanical metronomes
-// - Tap Tempo
-// - Time-Based or Beat-Based Timing
-// - Internal sync, host sync
-// - Adjustable MIDI volume and MIDI channel
-// - Adjustable notes for regular beats, beginning of bar and stop. 
-//
+// Metronome
+// 3E, 2025-2026
 //
 // Changelog 2025-03-26
 // - New parameter accentFactor: how much more velocity do accent notes have
 // - Volume knob is now by xy-pad, together with accentFactor
-// - New parameter cycleMode: duration of cycle is counted in milliseconds or bars
-// - Knob 9 assigned to cycleMode
+// - New parameter domain: cycle length is displayed in milliseconds or bars
+// - Knob 9 assigned to domain
 //
 // Changelog 2025-05-26
 // - Fixed sprint not working
@@ -28,270 +14,441 @@
 // - Fixed tap tempo not working after three taps. This was a follow-up from 2025-05-26
 //
 // Changelog 2026-05-17
-// - Fixed missing @SetBeatDuration on handler for tempo knob
+// - Fixed missing @CalculateCycle on handler for tempo knob
+//
+// Changelog 2026-12-21
+// - Unified tempo handling across Internal and Host Sync modes.
+// - Bidirectional tempo synchronization with the host.
+// - Extended tempo range from 20 to 999 BPM.
+// - Revised stepped tempo scale.
+// - Bar-aligned cycle transitions in both Time and Meter domains.
+// - Replaced CC-based tempo control with 14-bit Pitch Bend for improved host tempo accuracy.
+// - Improved tempo and time readouts.
+// - Improved host transport handling.
+// - Various internal improvements and bug fixes.
+
+
 
 @OnLoad
-    SYNC_INTERNAL       = 0
-    SYNC_HOST           = 1
+    Call @DefineConstants
+    Call @DefineControllers
 
-    KNOB_TEMPO          = 0
-    KNOB_PERFORMANCE    = 1
-    KNOB_DURATION       = 2
-    KNOB_COUNT_MODE     = 3
-    KNOB_BEATS_PER_BAR  = 4
-    KNOB_BEAT_NOTE      = 5
-    KNOB_BAR_NOTE       = 6
-    KNOB_STOP_NOTE      = 7
-    KNOB_PLAY_CHAN      = 8
-    KNOB_SYNC_MODE      = 9
-
-    PAD_ENGAGE          = 0
-    PAD_TAP_TEMPO       = 1
-    PAD_DEC             = 2
-    PAD_INC             = 3
-
-    BEAT_VALUES         = [2,4,8]
-    ONE_MINUTE_MS       = 60000
-
-    TIMER_BEAT          = 0          // beat clock
-    TIMER_TAP           = 1          // tap tempo counter
-
-    ID_CC_TOGGLE_PLAY   = 100  
-    ID_CC_TAP_TEMPO     = 103  
-    ID_CC_TEMPO         = 127
-    SYSTEM_CHANNEL      = 15         // Midi channel for AUM messages
-
-    TEMPO_STEPS[0]      = [30,32,34,36,38,40,42,44,46,48,50,52,54,56,58,60]
-    TEMPO_STEPS[16]     = [63,66,69,72]
-    TEMPO_STEPS[20]     = [76,80,84,88,92,96,100,104,108,112,116,120]
-    TEMPO_STEPS[32]     = [126,132,138,144]
-    TEMPO_STEPS[36]     = [152,160,168,176,184,192,200,208,216,224,232,240]
-    TEMPO_STEPS_LAST    = 47
-
-    MODE_METER          = 0        // in this mode the cycle duration is displayed in bars
-    MODE_TIME           = 1        // in this mode the cycle duration is displayed in seconds
-    CYCLE_DURATIONS     = [1,2,4,8,16,32,48,64,96,128,256,512,1024]
-    MAX_CYCLE_DURATION[MODE_METER] = 12 
-    MAX_CYCLE_DURATION[MODE_TIME]  = 39 
-
-
-
-    if Unassigned baseTempo
-        baseTempo            = 100               // tempo knob value, base tempo for sprints
-        internalTempo        = 100               // internal tempo, for restoring tempo after HOST_SYNC
-        performanceMode      = 1                 // infinite, one cycle, sprint
-        duration[MODE_METER] = 6                 // value for duration knob in mode_meter
-        duration[MODE_TIME]  = 5                 // value for duration knob in mode_time 
-        cycleMode            = MODE_TIME         // duration of cycle is displayed either in bars or seconds
-        beatsPerBar          = 4                 // upper value of time signature
-        beatNote             = 36                // MIDI note for a beat
-        barNote              = 36                // MIDI note for beginning of bar
-        stopNote             = 38                // MIDI note for stop sound
-        playChan             = 0                 // MIDI channel for notes
-        volume               = 100               // MIDI velocity
-        accentFactor         = 0.25              // loudness relation of the accent notes
-        syncMode             = SYNC_INTERNAL     // internal: use timer, host: host clock
+    if Unassigned bpmBase
+        bpmBase                   = TEMPO_STEPS[36]        // effective current bpm    
+        cycleMode                 = CYCLE_ONE_TIME         // infinite, one cycle, sprint
+        domain                    = DOMAIN_METER           // cycle length is handled either in bars or seconds
+        cycleLength[DOMAIN_METER] = 6                      // cycle length in DOMAIN_METER
+        cycleLength[DOMAIN_TIME]  = 6                      // cycle length in DOMAIN_TIME
+        beatsPerBar               = 4                      // upper value of time signature
+        internalBPB               = 4                      // fallback value when syncMode has changed
+        beatNote                  = 36                     // MIDI note for a beat
+        barNote                   = 36                     // MIDI note for beginning of bar
+        stopNote                  = 38                     // MIDI note for stop sound
+        outChan                   = 0                      // MIDI channel for notes
+        volume                    = 100                    // MIDI velocity
+        accentFactor              = 0.5                    // loudness relation of the accent notes
+        syncMode                  = SYNC_INTERNAL          // internal: use timer, host: host clock
     endif
 
-    engaged       = 0
-    beatCounter   = 0
-    beatMillis    = 0
-    cycleMillis   = 0
-    currentNote   = -1
-    currentVolume = volume
-    currentTempo  = baseTempo
-    currentSprint = 0
-    timerMode     = TIMER_BEAT  // timer drives either beat clock or tap tempo counter
-    timerRunning  = NO
-    tapMillis     = 0
+    TEST_MODE = NO
+    Call @SetTestConfig
 
-    finetuneMode   = NO
-    finetuneAnchor = 0
-    previousKnob   = -1
+    bpmCurrent        = bpmBase                            // bpm anchor for tempo sprints
+    
+    engaged           = 0
+    beatCounter       = 0
+    beatMillis        = 0
+    cycleBeats        = 0
+    cycleBars         = 0
+    cyclePhase        = 0                                  // metric start phase of a cycle (in SYNC_HOST / DOMAIN_TIME)
+    cyclePhaseKnown   = NO
+    elapsedBeats      = 0
+    startTime         = SystemTime
 
-    ShowLayout 0       // (4 pads, 10 knobs)
+    currentNote       = -1
+    currentVolume     = volume
+
+    timerMode         = TIMER_OFF                          // timer drives either beat clock or tap tempo counter
+    timerInterval     = 0                                  // sentinel for changes of the timer interval    
+    prevTimerMode     = timerMode
+
+    tapMillis         = 0
+
+    prevHostRunning   = NO
+    prevTapTime       = SystemTime                         // timestamp for tap tempo
+
+    finetuneMode      = NO
+
+    ShowLayout 0                                           // (4 pads, 10 knobs)
     SetShortName {MET}
-    LabelPads { }
     LabelXY {Volume/Accent}
 
-    Call @SetDuration
-    Call @UpdateTimer
+    Call @CalculateCycle
+    Call @ConfigureTimer
     Call @UpdateUI
     Call @UpdatePadLabels
-    Call @UpdateTimeLabel
 @End
 
 
-@OnKnobChange
-    knob  = LastKnob
-    value = GetKnobValue knob
-    
-    Call @SetFinetuneAnchor
+// Handler for a timer event or a host beat event
+// Timer events are triggered every beat.
+//
+@HandleBeat
+    if engaged=YES
+        currentNote   = -1
+        currentVolume = volume
 
-    if knob=KNOB_TEMPO
-        if finetuneMode=YES
-            currentTempo = Round (TranslateScale value, 0, 127, 0, TEMPO_STEPS[TEMPO_STEPS_LAST])
-        else
-            step         = Round (TranslateScale value, 0, 127, 0, TEMPO_STEPS_LAST)
-            currentTempo = TEMPO_STEPS[step]
+        if cycleMode>=CYCLE_ONE_TIME
+            Call @HandleCycle
         endif
 
-        Call @SetBeatDuration
-        Call @SetBaseTempo
-        Call @SendTempo
-        Call @UpdateTimer
-        Call @UpdateTempoLabel
-        Call @UpdateTimeLabel
-
-    elseif knob=KNOB_PERFORMANCE
-        performanceMode = Round (TranslateScale value, 0, 127, 0, 5)
-        Call @UpdateTimeLabel
-
-    elseif knob=KNOB_DURATION
-        duration[cycleMode] = Round (TranslateScale value, 0, 127, 0, MAX_CYCLE_DURATION[cycleMode])
-        Call @SetCycleDuration
-        Call @UpdateTimeLabel
-    
-    elseif knob=KNOB_BEATS_PER_BAR
-        if syncMode=SYNC_INTERNAL
-            beatsPerBar = Round (TranslateScale value, 0, 127, 2, 12)
-            Call @UpdateTimeLabel
-        endif
-
-    elseif knob=KNOB_COUNT_MODE
-        cycleMode = Round (TranslateScale value, 0, 127, 0, 1)
-        Call @SetCycleDuration
-        Call @UpdateLengthKnobValue
-        Call @UpdateTimeLabel
-
-    elseif knob=KNOB_BEAT_NOTE
-        if finetuneMode=YES
-            beatNote    = (Round (TranslateScale value, 0, 127, 0, 11)) + (RoundDown(beatNote/12))*12
-            if currentNote<>beatNote
-                currentNote = beatNote
-                Call @SendNote
-            endif
-        else 
-            beatNote = Round (TranslateScale value, 0, 127, -1, 127)
-        endif
-
-    elseif knob=KNOB_BAR_NOTE
-        if finetuneMode=YES
-            barNote     = (Round (TranslateScale value, 0, 127, 0, 11)) + (RoundDown(barNote/12))*12
-            if currentNote<>barNote
-                currentNote = barNote
-                Call @SendNote
-            endif
-        else 
-            barNote = Round (TranslateScale value, 0, 127, -1, 127)
-        endif
-
-    elseif knob=KNOB_STOP_NOTE
-        if finetuneMode=YES
-            stopNote    = (Round (TranslateScale value, 0, 127, 0, 11)) + (RoundDown(stopNote/12))*12
-            if currentNote<>stopNote
-                currentNote = stopNote
-                Call @SendNote
-            endif
-        else 
-            stopNote = Round (TranslateScale value, 0, 127, -1, 127)
-        endif
-    
-    elseif knob=KNOB_PLAY_CHAN
-        playChan = Round (TranslateScale value, 0, 127, 0, 15)
-
-    elseif knob=KNOB_SYNC_MODE
-        oldSyncMode = syncMode
-        syncMode    = Round (TranslateScale value, 0, 127, 0, 1)
-        
-        if oldSyncMode<>syncMode
+        if engaged=YES AND currentNote=-1             // currentNote>-1 when stop note is set
             if syncMode=SYNC_INTERNAL
-                if engaged=YES
-                    Call @ToggleEngage
-                endif
-                currentTempo = internalTempo
-                beatsPerBar  = Round (TranslateScale (GetKnobValue KNOB_BEATS_PER_BAR), 0, 127, 2, 12)
-            elseif syncMode=SYNC_HOST
-                currentTempo = HostTempo
-                beatsPerBar  = HostBeatsPerMeasure
+                phase = beatCounter % beatsPerBar     // internal metric phase
+            else
+                phase = HostBeat % beatsPerBar        // host metric phase
             endif
-            
-            Call @SetBaseTempo
-            Call @SetDuration
-            Call @UpdateTimer
-            Call @UpdateUI
 
-           if engaged=YES and timerRunning=NO
-                Call @StartTimer
+            if phase=0                                // set bar note on first beat of bar
+                currentNote   = barNote
+                currentVolume = volume * accentFactor
+            else
+                currentNote   = beatNote
+                currentVolume = volume * (1 - accentFactor)
+            endif
+        endif
+
+        Call @SendNote
+        
+        if engaged=YES
+            beatCounter = beatCounter + 1
+        endif
+        Call @DisplayTime
+    endif
+@End
+
+
+// Checks if current cycle has ended.
+// Depending on cycleMode: stops the metronome or performs a sprint tempo change.
+//
+@HandleCycle
+    if beatCounter>=cycleBeats                                  // current cycle finished
+        currentNote = stopNote
+
+        if cycleMode=CYCLE_ONE_TIME                             // stop after one cycle
+            engaged = NO
+            Call @ApplyEngage                           
+
+        else                                                    // sprint mode
+            sprintMax = TEMPO_STEPS[MAX_SPRINT_STEP[syncMode]]
+            if bpmCurrent>=sprintMax                            // reached max tempo, end sprint
+                engaged = NO
+                Call @ApplyEngage
+            else
+                beatCounter = 0
+                cyclePhase  = 0                
+                Call @PerformSprint                             // increase bpmCurrent
             endif
         endif
     endif
+@End
 
+
+// Increases bpmCurrent by a number of tempo steps given by cycleMode.
+//
+@PerformSprint
+    bpmLookup = bpmCurrent
+    Call @FindTempoStep
+
+    step       = Clip (step + (cycleMode - 2)), 0, MAX_SPRINT_STEP[syncMode]
+    bpmCurrent = TEMPO_STEPS[step]
+
+    Call @CalculateCycle
+    Call @ConfigureTimer
+    Call @SendTempo
+    Call @DisplayTempo
+    Call @DisplayTime
+@End
+
+
+// Toggles the engaged-state, starts or stops the metronome, updates UI
+//
+@ApplyEngage
+    bpmCurrent      = bpmBase
+    beatCounter     = 0
+    tapMillis       = 0
+    cyclePhase      = 0
+    cyclePhaseKnown = NO
+    startTime       = SystemTime
+
+    Call @CalculateCycle
+    Call @ConfigureTimer
+    Call @UpdatePadLabels
     Call @UpdateKnobLabels
+    Call @DisplayTempo
+    Call @DisplayTime
+
+    if syncMode=SYNC_INTERNAL
+        if engaged=YES
+            Call @HandleBeat         // start immediately, first beat at current moment, following beats from timer
+        endif
+    else
+        Call @ToggleHostTransport
+        if cycleMode>=CYCLE_SPRINT AND engaged=NO
+            Call @SendTempo
+        endif
+    endif
+@End
+
+
+// Sends a CC message with ID_CC_TOGGLE_PLAY in order to toggle host transport
+//
+@ToggleHostTransport
+    if engaged=YES
+        Call @StartHostTransport
+    else
+        Call @StopHostTransport
+    endif
+@End
+
+
+@StartHostTransport
+    prevHostRunning = HostRunning
+    if HostRunning=NO
+        SendMidiCC HOST_CHAN, ID_CC_START, 127
+    endif
+@End
+
+
+@StopHostTransport
+    if prevHostRunning=NO AND HostRunning=YES
+        SendMidiCC HOST_CHAN, ID_CC_STOP, 127
+        SendMidiCC HOST_CHAN, ID_CC_STOP, 0, 10
+        SendMidiCC HOST_CHAN, ID_CC_STOP, 127, 50
+        SendMidiCC HOST_CHAN, ID_CC_STOP, 0, 60
+    endif    
+@End
+
+
+// Calculates millis per beat, beats per cycle, bars per cycle.
+// The metric phase of host transport is taken into account.
+//
+@CalculateCycle
+    beatMillis = ONE_MINUTE_MS / bpmCurrent                               // length of one beat in milliseconds, dependent on the bpmCurrent
+    length     = cycleLength[domain]
+
+    if domain=DOMAIN_METER
+        cycleBars = Pow 2, length
+
+        if cycleMode>=CYCLE_SPRINT AND length>0
+            cycleBars = RoundDown ((cycleBars * bpmCurrent) / bpmBase)    // compensate cycle length with bpmCurrent
+        endif
+
+        if cycleBars<1
+            cycleBars = 1
+        endif
+
+        if cyclePhase>0
+            cycleBars = cycleBars + 1
+        endif
+
+    elseif domain=DOMAIN_TIME
+
+        targetSeconds = CYCLE_LENGTHS[length]
+        cycleBars     = RoundUp (((targetSeconds * bpmCurrent) + (cyclePhase * 60)) / (beatsPerBar * 60))
+    endif
+
+    cycleBeats = cycleBars * beatsPerBar
+@End
+
+
+@OnTimer
+    if timerMode=TIMER_BEAT
+        Call @HandleBeat
+
+    elseif timerMode=TIMER_HOST_MONITOR
+        Call @MonitorHostTransport
+    endif
+@End
+
+
+// Set the timer interval to one beat (beatMillis)
+//
+@ConfigureTimer
+    prevTimerMode = timerMode
+
+    if syncMode=SYNC_HOST
+        timerMode = TIMER_HOST_MONITOR
+        interval  = 50
+
+    elseif engaged=YES
+        timerMode = TIMER_BEAT
+        interval  = beatMillis
+
+    else
+        timerMode = TIMER_OFF
+    endif
+
+    if timerMode=TIMER_OFF
+        if prevTimerMode<>TIMER_OFF
+            StopTimer
+        endif
+    else
+        if interval<>timerInterval
+            SetTimerInterval interval
+            timerInterval = interval
+        endif
+
+        if prevTimerMode=TIMER_OFF
+            StartTimer
+        elseif prevTimerMode<>timerMode
+            ResetTimer
+        endif
+    endif
+@End
+
+
+// Update tempo related values, timer and UI on tempo changes.
+//
+@ApplyTempo
+    Call @CalculateCycle
+    Call @ConfigureTimer
+    Call @UpdateTempoKnobValue
+    Call @UpdateTempoKnobLabel
+    Call @DisplayTempo
+    Call @DisplayTime
+@End
+
+
+// Sends currentNote to MIDI 
+//
+@SendNote
+    if currentNote>NOTE_MUTE
+        FlashUserLED
+        SendMIDINoteOn  outChan, currentNote, currentVolume 
+        SendMIDINoteOff outChan, currentNote, 0, 100
+    endif
+@End
+
+
+// Sends changes of bpmCurrent to host.
+//
+@SendTempo
+    if syncMode=SYNC_HOST
+        value = Clip bpmCurrent, BPM_MIN, BPM_SYNC_MAX
+        value = Round (TranslateScale value, BPM_MIN, BPM_SYNC_MAX, 0, 16383)
+        SendMIDIPitchBend HOST_CHAN, value
+    endif
+@End
+
+
+// Monitors changes of HostTempo and HostBeatsPerMeasure.
+// Sets internal tempo to HostTempo.
+//
+@MonitorHostTransport
+    if syncMode=SYNC_HOST
+        if bpmCurrent<>(Round HostTempo) OR beatsPerBar<>HostBeatsPerMeasure
+
+            beatsPerBar = HostBeatsPerMeasure
+            bpmCurrent  = Round HostTempo
+
+            if cycleMode<CYCLE_SPRINT OR engaged=NO
+                bpmBase = bpmCurrent
+            endif
+
+            Call @ApplyTempo
+            Call @UpdateBPBKnobLabel
+        endif
+    endif
+@End
+
+
+// Finds the index in TEMPO_STEPS for bpmLookup.
+// Returns: step
+//
+@FindTempoStep
+    step = 0
+    bpm  = Round bpmLookup
+    
+    for i=0 to NUM_TEMPO_STEPS-1         // get the index for baseTempo in TEMPO_STEPS
+        if TEMPO_STEPS[i]<=bpm
+            step = i
+        endif
+    endfor
+@End
+
+
+@DisplayTempo
+    LabelPads {Tempo }, (Round bpmCurrent), { BPM}
+@End
+
+
+// Updates all elements in the Mozaic UI.
+//
+@UpdateUI
+    Call @UpdateKnobValues
+    Call @UpdateXYValues
+    Call @UpdateKnobLabels
+    Call @DisplayTempo
+    Call @DisplayTime
+@End
+
+
+@OnHostStop
+    if syncMode=SYNC_HOST AND engaged=YES
+        engaged = NO
+        Call @ApplyEngage
+    endif
 @End
 
 
 @OnPadDown
-    if lastPad=PAD_ENGAGE
-        timerMode = TIMER_BEAT
-        Call @ToggleEngage
+    if LastPad=PAD_ENGAGE
+        engaged = NOT engaged
+        Call @ApplyEngage
 
-    elseif lastPad=PAD_INC OR lastPad=PAD_DEC
-        tempoChange = Clip (1 - (2*(lastPad=PAD_DEC))), -1, 1
-        Call @ChangeTempo
-        Call @SetBaseTempo     
-        Call @SendTempo 
-        Call @UpdateTimer
-        // Call @PerformSprint
-        Call @UpdateTimeLabel
-        Call @UpdateTempoLabel
-        Call @UpdateTempoKnobValue
-        Call @UpdateTempoKnobLabel
+    elseif LastPad=PAD_INC OR LastPad=PAD_DEC
+        bpmLookup = bpmCurrent
+        Call @FindTempoStep
 
-    elseif lastPad=PAD_TAP_TEMPO
+        step       = Clip (step + 1 - (2 * (LastPad=PAD_DEC))), 0, (NUM_TEMPO_STEPS-1)
+        bpmCurrent = TEMPO_STEPS[step]
+        bpmBase    = bpmCurrent
+
+        Call @ApplyTempo
+        Call @SendTempo
+
+    elseif LastPad=PAD_TAP_TEMPO
         if syncMode=SYNC_INTERNAL
-        
-            if timerMode<>TIMER_TAP
-                timerMode = TIMER_TAP
-                tapMillis = 0
-                if engaged=YES
-                    Call @ToggleEngage
-                endif
-                SetTimerInterval 1
-                StartTimer
-            
-            else
-                if tapMillis<=3000    // 20 bpm
-                    currentTempo = Round (ONE_MINUTE_MS/tapMillis)
-                    baseTempo    = currentTempo
-                    Call @SetDuration
-                    Call @UpdateUI
-                endif
-                tapMillis = 0
+
+            tapMillis = SystemTime - prevTapTime
+
+            if tapMillis>0 AND tapMillis<=TAP_TIMEOUT    // 20 bpm
+                bpmCurrent = Clip (ONE_MINUTE_MS / tapMillis), BPM_MIN, BPM_MAX
+                bpmBase    = bpmCurrent
+                Log {OnPadDown}, { bpmCurrent=}, bpmCurrent
+                Call @ApplyTempo
+                Call @SendTempo
             endif
 
+            prevTapTime = SystemTime
+
         elseif syncMode=SYNC_HOST
-            SendMidiCC SYSTEM_CHANNEL, ID_CC_TAP_TEMPO, 127
-            currentTempo = HostTempo
-            Call @SetBaseTempo
-            Call @SetDuration
-            Call @UpdateUI
+            SendMidiCC HOST_CHAN, ID_CC_TAP_TEMPO, 127     // @MonitorHostTransport will update internal state
         endif
     endif
 @End
 
 
 @OnPadUp
-    if lastPad=PAD_TAP_TEMPO AND syncMode=SYNC_HOST
-        SendMidiCC SYSTEM_CHANNEL, ID_CC_TAP_TEMPO, 0 
+    if LastPad=PAD_TAP_TEMPO AND syncMode=SYNC_HOST
+        SendMidiCC HOST_CHAN, ID_CC_TAP_TEMPO, 0 
     endif
 @End
 
 
 @OnShiftDown
     finetuneMode = YES
-    previousKnob = -1
-
     Call @UpdateKnobValues
 @End
 
@@ -310,375 +467,268 @@
 
 @OnNewBeat
     if syncMode=SYNC_HOST
+        Call @MonitorHostTransport
+
+        if engaged=YES
+            phase = HostBeat % beatsPerBar
+
+            if cyclePhaseKnown=NO OR (beatCounter % beatsPerBar)<>phase
+
+                if beatCounter=0
+                    cyclePhase = phase
+                endif
+
+                beatCounter = ((RoundDown (beatCounter / beatsPerBar)) * beatsPerBar) + phase
+
+                cyclePhaseKnown = YES
+                Call @CalculateCycle
+            endif
+        endif
+
         Call @HandleBeat
     endif
 @End
 
 
-@OnHostStart
-    Call @UpdateTempoLabel
-@End
+@OnKnobChange
+    knob  = LastKnob
+    value = GetKnobValue knob
+    
+    if knob=KNOB_TEMPO
+        step  = Round (TranslateScale value, 0, 127, 0, NUM_TEMPO_STEPS-1)
+        value = TEMPO_STEPS[step]
 
-
-@OnHostStop
-    if syncMode=SYNC_HOST and performanceMode=YES
-        currentTempo = baseTempo
-        Call @SendTempo
-    endif
-    Call @UpdateTempoLabel
-@End
-
-
-@OnTimer
-    if timerMode=TIMER_BEAT
-        if syncMode=SYNC_INTERNAL
-            Call @HandleBeat
+        if value<>bpmCurrent
+            bpmCurrent = value
+            if (cycleMode<CYCLE_SPRINT OR engaged=NO)
+                bpmBase = bpmCurrent
+            endif
+            Call @ApplyTempo
+            Call @SendTempo
         endif
-    elseif timerMode=TIMER_TAP
-        tapMillis = tapMillis+1
-    endif
-@End
 
+    elseif knob=KNOB_CYCLE_MODE
+        value = Round (TranslateScale value, 0, 127, 0, 6)
+        if value<>cycleMode
+            cycleMode       = value
+            beatCounter     = 0
+            cyclePhaseKnown = NO
+            bpmCurrent      = bpmBase
 
-// Handler for a timer event or a host beat event
-// Timer events are triggered every beat
-//
-@HandleBeat
-    if engaged=YES
-        currentNote   = -1
-        currentVolume = volume
+            Call @CalculateCycle
+            Call @ApplyTempo
+            Call @DisplayTime
+        endif
 
-        if performanceMode>0                                     // 0=infinite
-            if (beatCounter*beatMillis)>=cycleMillis             // current cycle finished
+    elseif knob=KNOB_CYCLE_LENGTH
+        value = Round (TranslateScale value, 0, 127, 0, MAX_CYCLE_LENGTH[domain])
+        if value<>cycleLength[domain]
+            cycleLength[domain] = value
+            Call @CalculateCycle
+            Call @DisplayTime
+        endif
+    
+    elseif knob=KNOB_DOMAIN
+        value = Round (TranslateScale value, 0, 127, 0, 1)
+        if value<>domain
+            domain = value
+            Call @CalculateCycle
+            Call @DisplayTime
+            Call @UpdateCycleLengthKnobValue
+        endif
+
+    elseif knob=KNOB_BPB
+        if syncMode=SYNC_INTERNAL
+            beatsPerBar = Round (TranslateScale value, 0, 127, 2, 12)
+            internalBPB = beatsPerBar
+            Call @CalculateCycle
+            Call @DisplayTime
+            Call @UpdateCycleLengthKnobValue
+        endif
+
+    elseif knob=KNOB_BEAT_NOTE
+        if finetuneMode=YES AND beatNote>NOTE_MUTE
+            beatNote = (Round (TranslateScale value, 0, 127, 0, 11)) + (RoundDown(beatNote / 12)) * 12
+            beatNote = Clip beatNote, 0, 127
+            if currentNote<>beatNote
+                currentNote = beatNote
+                Call @SendNote
+            endif
+        else 
+            beatNote = Round (TranslateScale value, 0, 127, NOTE_MUTE, 127)
+        endif
+
+    elseif knob=KNOB_BAR_NOTE
+        if finetuneMode=YES AND barNote>NOTE_MUTE
+            barNote = (Round (TranslateScale value, 0, 127, 0, 11)) + (RoundDown(barNote/12))*12
+            barNote = Clip barNote, 0, 127
+            if currentNote<>barNote
+                currentNote = barNote
+                Call @SendNote
+            endif
+        else 
+            barNote = Round (TranslateScale value, 0, 127, NOTE_MUTE, 127)
+        endif
+
+    elseif knob=KNOB_STOP_NOTE
+        if finetuneMode=YES AND stopNote>NOTE_MUTE
+            stopNote = (Round (TranslateScale value, 0, 127, 0, 11)) + (RoundDown(stopNote/12))*12
+            stopNote = Clip stopNote, 0, 127
+            if currentNote<>stopNote
                 currentNote = stopNote
-                
-                if performanceMode=1                             // stop after one cycle
-                    Call @ToggleEngage                           // sprint mode
-                else                                             // increase currentTempo
-                    beatCounter   = 0
-                    currentSprint = Clip (currentSprint+performanceMode-1), 0, TEMPO_STEPS_LAST
-                    Call @PerformSprint
-                    Call @UpdateTempoLabel
-                endif
+                Call @SendNote
             endif
+        else 
+            stopNote = Round (TranslateScale value, 0, 127, NOTE_MUTE, 127)
         endif
+    
+    elseif knob=KNOB_OUT_CHAN
+        outChan = Round (TranslateScale value, 0, 127, 0, 15)
 
-        if engaged=YES
-            if currentNote=-1             
-                newBar = beatCounter%beatsPerBar
-
-                if newBar=0
-                    currentNote = barNote
-                else
-                    currentNote   = beatNote
-                    currentVolume = volume*(1-accentFactor)
-                endif
-            endif
-
-        elseif syncMode=SYNC_INTERNAL
-            StopTimer
-        endif
-
-        Call @UpdateTimeLabel
-        Call @SendNote
-
-        beatCounter = beatCounter+1
-    endif
-@End
-
-
-// Sends currentNote to MIDI 
-//
-@SendNote
-    if currentNote>0
-        FlashUserLED
-        SendMIDINoteOn  playChan, currentNote, currentVolume 
-        SendMIDINoteOff playChan, currentNote, 0, 100
-    endif
-@End
-
-
-// Toggles the engaged-state, starts or stops the metronome, updates UI
-//
-@ToggleEngage
-    engaged       = NOT engaged
-    currentTempo  = baseTempo
-    currentSprint = 0
-    beatCounter   = 0
-
-    Call @SetDuration
-    Call @UpdateTimer
-    Call @SendTempo
-    Call @UpdatePadLabels
-    Call @UpdateKnobLabels
-    Call @UpdateTempoLabel
-    Call @UpdateTimeLabel
-
-    if engaged=NO
-        if syncMode=SYNC_INTERNAL
-            Call @StopTimer
-        else
-            // Call @ToggleHostPlay
-        endif
-
-    elseif engaged=YES
-        if syncMode=SYNC_INTERNAL
-            Call @UpdateTimer
-            Call @HandleBeat         // start immediately, first beat here, following beats from timer
-            Call @StartTimer
+    elseif knob=KNOB_SYNC_MODE
+        value = Round (TranslateScale value, 0, 127, 0, 1)
         
-        else
-            // Call @ToggleHostPlay
-        endif
-    endif
-@End
+        if value<>syncMode
+            syncMode = value
 
+            if syncMode=SYNC_INTERNAL
+                if engaged=YES
+                    Call @StopHostTransport
+                endif
+                beatsPerBar = internalBPB
+                if engaged=NO AND cycleMode<CYCLE_SPRINT
+                    bpmCurrent = bpmBase
+                endif
 
-// Calculates duration related data:
-// - beatMillis: duration of one beat in milliseconds, dependent on the currentTempo
-// - cycleMillis: duration of a cycle in milliseconds
-//
-@SetDuration
-    Call @SetBeatDuration
-    Call @SetCycleDuration
-@End
+            elseif syncMode=SYNC_HOST
+                if engaged=YES
+                    Call @StartHostTransport
+                    Call @SendTempo
 
-
-// Sets beatMillis: duration of one beat in milliseconds, dependent on the currentTempo
-//
-@SetBeatDuration
-    beatMillis = Round (ONE_MINUTE_MS/currentTempo)
-    // Call @UpdateTimer
-@End
-
-
-// Sets cycleMillis: duration of a cycle in milliseconds
-//
-@SetCycleDuration
-    if cycleMode=MODE_METER
-        bars        = CYCLE_DURATIONS[duration[cycleMode]]
-        cycleMillis = beatMillis*beatsPerBar*bars
-    elseif cycleMode=MODE_TIME
-        cycleMillis = ((30*duration[cycleMode])+30)*1000
-    endif
-@End
-
-
-// Set the timer interval to one beat (beatMillis)
-//
-@UpdateTimer
-    SetTimerInterval beatMillis
-@End
-
-
-// Sets baseTempo, which is the base tempo for sprints.
-//
-@SetBaseTempo
-    baseTempo = currentTempo
-    if syncMode=SYNC_INTERNAL
-        internalTempo = baseTempo
-    endif
-@End
-
-
-// Sends currentTempo to host if syncMode=SYNC_HOST
-//
-@SendTempo
-    if syncMode=SYNC_HOST
-        SendMidiCC SYSTEM_CHANNEL, ID_CC_TEMPO, ((currentTempo-20)*(127/480)) 
-    endif
-@End
-
-
-@CheckHostTempo
-    if syncMode=SYNC_HOST
-        if currentTempo<>HostTempo
-            currentTempo = HostTempo
-            Call @SetBaseTempo
-            Call @SetDuration
+                    cyclePhaseKnown = NO
+                endif
+            endif
+            
+            Call @CalculateCycle
+            Call @ConfigureTimer
             Call @UpdateUI
+            Exit
         endif
     endif
-@End
 
-
-// Calculates the offset from baseTempo by the value of tempoChange and sets currentTempo
-//
-@ChangeTempo
-    step = 0
-    for i=0 to TEMPO_STEPS_LAST         // get the index for baseTempo in TEMPO_STEPS
-        if TEMPO_STEPS[i]<=baseTempo
-            step = i
-        endif
-    endfor
-    step         = Clip (step+tempoChange), 0, 47
-    currentTempo = TEMPO_STEPS[step]
-
-    Call @SetDuration
-    Call @UpdateTimer
-@End
-
-
-// Sets currentTempo by adding currentSprint to baseTempo
-//
-@PerformSprint
-    tempoChange = currentSprint
-    Call @AdjustCycle
-    Call @ChangeTempo
-    Call @SendTempo
-@End
-
-
-// Adjusts currentCycle to the currentTempo to keep the lengths of the cycles consistent when on sprint
-//
-@AdjustCycle
-    bars  = CYCLE_DURATIONS[duration[cycleMode]]
-    
-    beat1 = Round (ONE_MINUTE_MS/baseTempo)
-    time1 = beat1*bars*beatsPerBar               // milliseconds for one cycle with tempo=baseTempo
-    
-    beat2 = Round (ONE_MINUTE_MS/currentTempo)
-    time2 = beat2*bars*beatsPerBar               // milliseconds for one cycle with tempo=currentTempo
-
-    delta   = time1-time2
-    addBars = Round (delta/(beat2*beatsPerBar))
-
-    cycleMillis = (bars+addBars*beatsPerBar)*beatMillis
-@End
-
-
-@StartTimer
-    StartTimer
-    timerRunning = YES
-@End
-
-
-@StopTimer
-    StopTimer
-    timerRunning = NO
-@End
-
-
-// Sends a CC message with ID_CC_TOGGLE_PLAY in order to toggle host transport
-//
-@ToggleHostPlay
-    SendMidiCC SYSTEM_CHANNEL, ID_CC_TOGGLE_PLAY, 127
+    Call @UpdateKnobLabels
 @End
 
 
 @UpdateKnobValues
-    SetKnobValue KNOB_PERFORMANCE, Round (TranslateScale performanceMode, 0, 5, 0, 127)
+    SetKnobValue KNOB_CYCLE_MODE, Round (TranslateScale cycleMode, 0, 6, 0, 127)
 
     if syncMode=SYNC_INTERNAL
-        SetKnobValue KNOB_BEATS_PER_BAR, Round (TranslateScale beatsPerBar, 2, 12, 0, 127)
+        SetKnobValue KNOB_BPB, Round (TranslateScale beatsPerBar, 2, 12, 0, 127)
     else
-        SetKnobValue KNOB_BEATS_PER_BAR, 0
+        SetKnobValue KNOB_BPB, 0
     endif
-    SetKnobValue KNOB_COUNT_MODE, TranslateScale cycleMode, 0, 1, 0, 127
+    SetKnobValue KNOB_DOMAIN, TranslateScale domain, 0, 1, 0, 127
 
     SetKnobValue KNOB_BEAT_NOTE, TranslateScale beatNote, -1, 127, 0, 127
     SetKnobValue KNOB_BAR_NOTE,  TranslateScale barNote,  -1, 127, 0, 127
     SetKnobValue KNOB_STOP_NOTE, TranslateScale stopNote, -1, 127, 0, 127
 
-    // if finetuneMode=NO
-    //     SetKnobValue KNOB_BEAT_NOTE,   (Round (TranslateScale (beatNote%12), 0, 11, 0, 127))
-    //     SetKnobValue KNOB_BAR_NOTE, (Round (TranslateScale (barNote%12), 0, 11, 0, 127))
-    //     SetKnobValue KNOB_STOP_NOTE,   (Round (TranslateScale (stopNote%12),   0, 11, 0, 127))
-    // else 
-    //     SetKnobValue KNOB_BEAT_NOTE, beatNote
-    //     SetKnobValue KNOB_BAR_NOTE,  barNote
-    //     SetKnobValue KNOB_STOP_NOTE, stopNote
-    // endif
-
-    SetKnobValue KNOB_PLAY_CHAN, Round (TranslateScale (playChan+1), 1, 16, 0, 127)
+    SetKnobValue KNOB_OUT_CHAN,  Round (TranslateScale (outChan+1), 1, 16, 0, 127)
     SetKnobValue KNOB_SYNC_MODE, Round (TranslateScale syncMode, 0, 1, 0, 127)
 
-    Call @UpdateLengthKnobValue
+    Call @UpdateCycleLengthKnobValue
     Call @UpdateTempoKnobValue
 @End
 
 
 @UpdateTempoKnobValue
-    SetKnobValue KNOB_TEMPO, Round (TranslateScale baseTempo, 0, 250, 0, 127)
+    bpmLookup = bpmBase
+    Call @FindTempoStep
+    SetKnobValue KNOB_TEMPO, (TranslateScale step, 0, NUM_TEMPO_STEPS-1, 0, 127)
 @End
 
 
-@UpdateLengthKnobValue
-    SetKnobValue KNOB_DURATION, (TranslateScale duration[cycleMode], 0, MAX_CYCLE_DURATION[cycleMode], 0, 127)
+@UpdateCycleLengthKnobValue
+    SetKnobValue KNOB_CYCLE_LENGTH, (TranslateScale cycleLength[domain], 0, MAX_CYCLE_LENGTH[domain], 0, 127)
 @End
 
 
 @UpdateKnobLabels
-    for i=0 to 9
-        LabelKnob i, { }
-    endfor
-    
     Call @UpdateTempoKnobLabel
-    if syncMode=SYNC_INTERNAL
-        LabelKnob KNOB_BEATS_PER_BAR, beatsPerBar, { BPB}
-    else
-        LabelKnob KNOB_BEATS_PER_BAR, {(}, HostBeatsPerMeasure, {) BPB}
+    Call @UpdateBPBKnobLabel
+
+    if cycleMode=CYCLE_INFINITE
+        LabelKnob KNOB_CYCLE_MODE, {Mode:Inf}
+    elseif cycleMode=CYCLE_ONE_TIME
+        LabelKnob KNOB_CYCLE_MODE, {Mode:One}
+    elseif cycleMode=CYCLE_SPRINT
+        LabelKnob KNOB_CYCLE_MODE, {Mode:Loop}
+    elseif cycleMode>CYCLE_SPRINT
+        LabelKnob KNOB_CYCLE_MODE, {Mode:Acc}, cycleMode-2
     endif
 
-    if performanceMode=0
-        LabelKnob KNOB_PERFORMANCE, {Infinite}
-    elseif performanceMode=1
-        LabelKnob KNOB_PERFORMANCE, {One Time}
-    else
-        LabelKnob KNOB_PERFORMANCE, {Accel }, performanceMode-1
-    endif
-
-    if cycleMode=MODE_METER
-        bars = CYCLE_DURATIONS[duration[cycleMode]]
-        if duration[cycleMode]=0
-            LabelKnob KNOB_DURATION, bars, { Bar}  
+    if domain=DOMAIN_METER
+        factor = cycleLength[domain]
+        bars   = Pow 2, factor
+        if cycleLength[domain]=0
+            LabelKnob KNOB_CYCLE_LENGTH, bars, { Bar}  
         else 
-            LabelKnob KNOB_DURATION, bars, { Bars}  
+            LabelKnob KNOB_CYCLE_LENGTH, bars, { Bars}  
         endif
     else
-        seconds = Round (cycleMillis/1000)
+        seconds = CYCLE_LENGTHS[cycleLength[domain]]
         minutes = RoundDown (seconds/60)
         if (seconds%60)<10
-            LabelKnob KNOB_DURATION, minutes, {:0}, seconds%60, { Min}
+            LabelKnob KNOB_CYCLE_LENGTH, minutes, {:0}, seconds%60, { Min}
         else
-            LabelKnob KNOB_DURATION, minutes, {:}, seconds%60, { Min}
+            LabelKnob KNOB_CYCLE_LENGTH, minutes, {:},  seconds%60, { Min}
         endif
     endif
 
-    if cycleMode=MODE_TIME
-        LabelKnob KNOB_COUNT_MODE, {Mode: Time}
+    if domain=DOMAIN_TIME
+        LabelKnob KNOB_DOMAIN, {Domain:⧖}
     else
-        LabelKnob KNOB_COUNT_MODE, {Mode: Bars}
+        LabelKnob KNOB_DOMAIN, {Domain:♩}
     endif
 
-    if beatNote=-1
-        LabelKnob KNOB_BEAT_NOTE, {Beat OFF}
+    if beatNote=NOTE_MUTE
+        LabelKnob KNOB_BEAT_NOTE, {Beat:MUTE}
     else
-        LabelKnob KNOB_BEAT_NOTE, {Beat }, (NoteName beatNote, YES)
+        LabelKnob KNOB_BEAT_NOTE, {Beat:}, (NoteName beatNote, YES)
     endif
-    if barNote=-1
-        LabelKnob KNOB_BAR_NOTE, {Bar OFF}
+    if barNote=NOTE_MUTE
+        LabelKnob KNOB_BAR_NOTE,  {Bar:MUTE}
     else
-        LabelKnob KNOB_BAR_NOTE, {Bar }, (NoteName barNote, YES)
+        LabelKnob KNOB_BAR_NOTE,  {Bar:}, (NoteName barNote, YES)
     endif
-    if stopNote=-1
-        LabelKnob KNOB_STOP_NOTE, {Stop OFF}
+    if stopNote=NOTE_MUTE
+        LabelKnob KNOB_STOP_NOTE, {Stop:MUTE}
     else
-        LabelKnob KNOB_STOP_NOTE, {Stop }, (NoteName stopNote, YES)
+        LabelKnob KNOB_STOP_NOTE, {Stop:}, (NoteName stopNote, YES)
     endif
     
-    LabelKnob KNOB_PLAY_CHAN, {Chan }, playChan+1
+    LabelKnob KNOB_OUT_CHAN, {Ch:}, outChan+1
 
     if syncMode=SYNC_INTERNAL
-        LabelKnob KNOB_SYNC_MODE, {Sync Int}
+        LabelKnob KNOB_SYNC_MODE, {Sync:Int}
     else 
-        LabelKnob KNOB_SYNC_MODE, {Sync Host}
+        LabelKnob KNOB_SYNC_MODE, {Sync:Host}
     endif
 @End
 
 
 @UpdateTempoKnobLabel
-    LabelKnob KNOB_TEMPO, baseTempo, { BPM}
+    LabelKnob KNOB_TEMPO, bpmBase, { BPM}
+@End
+
+
+@UpdateBPBKnobLabel
+    if syncMode=SYNC_INTERNAL
+        LabelKnob KNOB_BPB, beatsPerBar, { BPB}
+    else
+        LabelKnob KNOB_BPB, {(}, beatsPerBar, {) BPB}
+    endif
 @End
 
 
@@ -688,66 +738,157 @@
 
 
 @UpdatePadLabels
-    LabelPad PAD_ENGAGE, {Run}
+    LabelPad PAD_ENGAGE,    {Run}
     LabelPad PAD_TAP_TEMPO, {Tap Tempo}
-    LabelPad PAD_DEC, {Tempo -}
-    LabelPad PAD_INC, {Tempo +}
+    LabelPad PAD_DEC,       {Tempo -}
+    LabelPad PAD_INC,       {Tempo +}
 
-    if syncMode=SYNC_INTERNAL
-        ColorPad PAD_ENGAGE, engaged*3       // 0=white, 3=green
-    else 
-        if HostRunning=YES 
-            ColorPad PAD_ENGAGE, engaged*3   // 0=white, 3=green
-        else
-            ColorPad PAD_ENGAGE, engaged*2   // 0=white, 3=green
-        endif
-    endif
+    ColorPad PAD_ENGAGE, engaged*3       // 0=white, 3=green
 @End
 
 
-@UpdateTimeLabel
-    if performanceMode>0
-        millisLeft = cycleMillis-(beatCounter*beatMillis)
-        seconds    = Round (millisLeft/1000)
-        minutes    = RoundDown (seconds/60)
-        bars       = Round (millisLeft/beatMillis/beatsPerBar)
+@DisplayTime
+    if cycleMode=CYCLE_INFINITE                                
+        millis = (SystemTime - startTime) * (engaged = YES)    // absolute time since start
+        beats  = beatCounter
+    else                                                       
+        elapsedBeats = Clip (beatCounter - 1), 0, cycleBeats   // beats since cycle start
+        beats        = cycleBeats - elapsedBeats               // remaining beats
+        millis       = beats * beatMillis                      // calculate time for remaining beats
+    endif
 
-        // Log {UpdateTimeLabel millisLeft=}, millisLeft, { beatMillis=}, beatMillis, { cycleMillis=}, cycleMillis, { beatCounter=}, beatCounter
+    bars    = RoundUp (beats / beatsPerBar)
+    seconds = Round (millis / 1000)
+    minutes = RoundDown (seconds / 60)
         
-        if (seconds%60)<10
-            LabelPads {Time }, minutes, {:0}, seconds%60, { Min   Bars: }, bars
-        else
-            LabelPads {Time: }, minutes, {:}, seconds%60, { Min   Bars: }, bars
-        endif
-    else 
-        LabelPads { }
+    if (seconds%60)<10
+        LabelKnobs {Bars:}, bars, {   Beats:}, (Round beats), {   Time:}, minutes, {:0}, (seconds%60)
+    else
+        LabelKnobs {Bars:}, bars, {   Beats:}, (Round beats), {   Time:}, minutes, {:},  (seconds%60)
     endif
 @End
 
 
-@UpdateTempoLabel
-    LabelKnobs {Tempo }, currentTempo, { BPM}
+@SetTestConfig
+    if TEST_MODE=YES
+        bpmBase                   = TEMPO_STEPS[36]
+        cycleMode                 = CYCLE_SPRINT + 4
+        domain                    = DOMAIN_TIME            
+        cycleLength[DOMAIN_METER] = 2                      
+        cycleLength[DOMAIN_TIME]  = 0                      
+        beatsPerBar               = 4                      
+        internalBPB               = 4                      
+        beatNote                  = 40                     
+        barNote                   = 39                     
+        stopNote                  = 42                     
+        outChan                   = 4                     
+        volume                    = 100                    
+        accentFactor              = 0.5                    
+        syncMode                  = SYNC_INTERNAL          
+    endif
 @End
 
 
-@UpdateUI
-    Call @UpdateKnobValues
-    Call @UpdateLengthKnobValue
-    Call @UpdateXYValues
-    Call @UpdateKnobLabels
-    Call @UpdateTempoLabel
-    Call @UpdateTimeLabel
-@End
-
-
-
-// Sets the bias for knob finetuning. Is called each time a different knob is turned.
+// Constants for this script.
 //
-@SetFinetuneAnchor
-    if finetuneMode=YES AND previousKnob<>LastKnob
-        previousKnob   = LastKnob
-        finetuneAnchor = GetKnobValue LastKnob
-    endif
+@DefineConstants
+    KNOB_TEMPO         = 0
+    KNOB_CYCLE_MODE    = 1
+    KNOB_CYCLE_LENGTH  = 2
+    KNOB_DOMAIN        = 3
+    KNOB_BPB           = 4
+    KNOB_BEAT_NOTE     = 5
+    KNOB_BAR_NOTE      = 6
+    KNOB_STOP_NOTE     = 7
+    KNOB_OUT_CHAN      = 8
+    KNOB_SYNC_MODE     = 9
+
+    PAD_ENGAGE         = 0
+    PAD_TAP_TEMPO      = 1
+    PAD_DEC            = 2
+    PAD_INC            = 3
+
+    HOST_CHAN          = 15         // Midi channel for AUM messages
+    ONE_MINUTE_MS      = 60000
+    TAP_TIMEOUT        = 3000       // TIMER_TAP without taps ends after this period
+    NOTE_MUTE          = -1         // indicates that no notes will be send
+
+    SYNC_INTERNAL      = 0
+    SYNC_HOST          = 1
+    
+    TIMER_OFF          = 0          // timer stopped
+    TIMER_BEAT         = 1          // beat clock
+    TIMER_HOST_MONITOR = 2          // monitor host tempo
+
+    DOMAIN_METER       = 0          // cycle length is handled in bars
+    DOMAIN_TIME        = 1          // cycle length is handled in seconds
+
+    CYCLE_INFINITE     = 0          // cycle modes
+    CYCLE_ONE_TIME     = 1
+    CYCLE_SPRINT       = 2          // sprint 1-4: cycleMode-1
+
+    CYCLE_LENGTHS[0]   = [ 10, 30, 60, 90,120,150,180,210]
+    CYCLE_LENGTHS[8]   = [240,270,300,330,360,390,420,450]
+    CYCLE_LENGTHS[16]  = [480,510,540,570,600]    
+    
+    TEMPO_STEPS[0]     = [20,22,24,26,28,30,32,34,36,38,40,42,44,46,48,50,52,54,56,58,60]
+    TEMPO_STEPS[21]    = [63,66,69,72]
+    TEMPO_STEPS[25]    = [76,80,84,88,92,96,100,104,108,112,116,120]
+    TEMPO_STEPS[37]    = [126,132,138,144]
+    TEMPO_STEPS[41]    = [152,160,168,176,184,192,200,208,216,224,232,240]
+    TEMPO_STEPS[53]    = [250,260,270,280,290]
+    TEMPO_STEPS[58]    = [300,320,340,360,380,400,420,440,460,480]
+    TEMPO_STEPS[68]    = [500,550,600,650,700,750,800,850,900,950,999]
+    
+    NUM_TEMPO_STEPS    = 79
+
+    BPM_MIN            = TEMPO_STEPS[0]
+    BPM_MAX            = TEMPO_STEPS[NUM_TEMPO_STEPS-1]
+    BPM_SYNC_MAX       = 500
+
+    MAX_SPRINT_STEP[SYNC_INTERNAL] = NUM_TEMPO_STEPS-1
+    MAX_SPRINT_STEP[SYNC_HOST]     = 68    // 480 BPM    
+
+    MAX_CYCLE_LENGTH[DOMAIN_METER] = 12 
+    MAX_CYCLE_LENGTH[DOMAIN_TIME]  = 21 
+@End
+
+
+// Standard set of 3E controllers
+//
+@DefineControllers
+    // previous version
+    // ID_CC_TOGGLE_PLAY 100 -> 102, ID_CC_START, ID_CC_STOP  
+    // ID_CC_TEMPO 103  -> Pitchbend
+
+    ID_CC_MODWHEEL         = 1
+    ID_CC_VOLUME           = 7   
+    ID_CC_PAN              = 8    
+    ID_CC_SEND             = 9     // 9,10,11,12    
+    ID_CC_MUTE             = 13
+    ID_CC_SOLO             = 14   
+    ID_CC_RECORD           = 15
+    ID_CC_UNSOLO_ALL       = 16
+    ID_CC_BYPASS           = 17
+    
+    ID_CC_GEN_KNOB         = 20    // generic knobs, 20..51
+    ID_CC_GEN_BUTTON       = 52    // generic buttons, 52..83   
+    ID_CC_WINDOW           = 84    // windows, 84..91 
+
+    ID_CC_SCROLL_TO_CHAN   = 92
+    ID_CC_TOGGLE_PLUGINS   = 93
+    ID_CC_SWITCH_TO_AUM    = 94
+    ID_CC_SHOW_SEQUENCER   = 95
+    ID_CC_SHOW_SAMPLE_POOL = 96 
+    ID_CC_SHOW_MONITOR     = 97 
+    ID_CC_SHOW_SCRIPT      = 98 
+
+    ID_CC_START            = 100
+    ID_CC_STOP             = 101  
+    ID_CC_TOGGLE_PLAY      = 102  
+    ID_CC_TAP_TEMPO        = 103
+    ID_CC_AUM_METRONOME    = 104
+    ID_CC_AUM_RECORD       = 105
 @End
 
 
